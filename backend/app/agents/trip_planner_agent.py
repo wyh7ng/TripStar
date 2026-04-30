@@ -3,6 +3,8 @@
 import json
 import asyncio
 import os
+import ast
+from datetime import datetime, timedelta
 from typing import Dict, Any, List, Callable, Awaitable, Optional
 from hello_agents import SimpleAgent
 from hello_agents.tools import MCPTool
@@ -403,6 +405,55 @@ class MultiAgentTripPlanner:
             return "\n".join(result_lines) if result_lines else json.dumps(data, ensure_ascii=False)
         except Exception as e:
             return f"高德天气降级 HTTP 请求失败: {e}"
+
+    def _run_map_tool(self, tool_name: str, arguments: dict) -> str:
+        """直接调用当前地图工具，绕过 LLM 的 TOOL_CALL 推理步骤。
+
+        这能避免某些兼容性较差的模型/中转服务忽略工具协议，直接输出
+        “我是编程助手，不能查天气/酒店”之类的无关文本。
+        """
+        try:
+            if self.map_provider == "google":
+                result = self._active_tool.run({
+                    "tool_name": tool_name,
+                    "arguments": arguments,
+                })
+            else:
+                result = self._active_tool.run({
+                    "action": "call_tool",
+                    "tool_name": tool_name,
+                    "arguments": arguments,
+                })
+            return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        except Exception as e:
+            return f"{tool_name} 调用失败: {e}"
+
+    async def _query_weather_context(self, city: str) -> str:
+        """直接获取天气上下文，避免依赖模型先学会调用工具。"""
+        tool_name = "google_maps_weather" if self.map_provider == "google" else "maps_weather"
+        response = await asyncio.to_thread(self._run_map_tool, tool_name, {"city": city})
+
+        # Google Weather 未启用或返回错误时，降级到高德 REST。
+        fail_keywords = ("无法", "失败", "错误", "error", "unknown", "抱歉", "sorry")
+        if any(kw in response.lower() for kw in fail_keywords):
+            fallback = await self._fallback_amap_weather(city)
+            if fallback and not any(kw in fallback.lower() for kw in fail_keywords):
+                return fallback
+
+        return response
+
+    async def _query_hotel_context(self, city: str, accommodation: str) -> str:
+        """直接获取酒店上下文，避免依赖模型先学会调用工具。"""
+        tool_name = "google_maps_text_search" if self.map_provider == "google" else "maps_text_search"
+        keywords = accommodation.strip() or "酒店"
+        if not any(token in keywords for token in ("酒店", "宾馆", "民宿", "Hotel", "hotel")):
+            keywords = f"{keywords}酒店"
+
+        return await asyncio.to_thread(
+            self._run_map_tool,
+            tool_name,
+            {"keywords": keywords, "city": city}
+        )
     
     async def plan_trip(
         self,
@@ -443,29 +494,14 @@ class MultiAgentTripPlanner:
             attraction_response = await asyncio.to_thread(search_xhs_attractions, request.city, keywords, _lang)
             print(f"📍 景点搜索结果: {attraction_response[:200]}...")
 
-            # 构建各Agent的查询（融入语言上下文）
-            _lang_hint = "" if _lang == "zh" else f" Please respond in {'English' if _lang == 'en' else _lang}."
-            weather_query = f"请查询{request.city}的天气信息{_lang_hint}"
-            hotel_query = f"请搜索{request.city}的{request.accommodation}酒店{_lang_hint}"
-
             print("  [2/3] 正在查询天气...")
             await self._emit_progress(progress_callback, "weather_search", "正在查询天气信息...", 50)
-            weather_response = await asyncio.to_thread(self.weather_agent.run, weather_query)
+            weather_response = await self._query_weather_context(request.city)
             print(f"🌤️  天气查询结果: {weather_response[:200]}...")
-
-            # Google 天气降级: 若 Google Weather API 未启用或调用失败，回退到高德天气 HTTP API
-            _weather_fail_keywords = ("无法", "失败", "错误", "error", "unknown", "抱歉", "sorry")
-            if self.map_provider == "google" and any(kw in weather_response.lower() for kw in _weather_fail_keywords):
-                print("  ⚠️ Google 天气查询失败，正在降级到高德天气 API...")
-                try:
-                    weather_response = await self._fallback_amap_weather(request.city)
-                    print(f"  ✅ 高德天气降级成功: {weather_response[:200]}...")
-                except Exception as _wb_err:
-                    print(f"  ❌ 高德天气降级也失败: {_wb_err}")
 
             print("  [3/3] 正在搜索酒店...")
             await self._emit_progress(progress_callback, "hotel_search", "正在搜索酒店推荐...", 70)
-            hotel_response = await asyncio.to_thread(self.hotel_agent.run, hotel_query)
+            hotel_response = await self._query_hotel_context(request.city, request.accommodation)
             print(f"🏨 酒店搜索结果: {hotel_response[:200]}...")
 
             print(f"\n✅ 基础信息搜集完成\n")
@@ -485,7 +521,13 @@ class MultiAgentTripPlanner:
             print(f"行程规划结果: {planner_response[:300]}...\n")
 
             # 解析最终计划
-            trip_plan = self._parse_response(planner_response, request)
+            trip_plan = self._parse_response(
+                planner_response,
+                request,
+                attraction_context=attraction_response,
+                weather_context=weather_response,
+                hotel_context=hotel_response,
+            )
 
             print(f"{'='*60}")
             print(f"✅ 旅行计划生成完成!")
@@ -818,7 +860,854 @@ JSON 的 key 名称保持英文不变，只翻译 value 中的文字。"""
             print(f"⚠️  LLM 修复 JSON 失败: {e}")
             return broken_json
 
-    def _parse_response(self, response: str, request: TripRequest) -> TripPlan:
+    def _normalize_planner_payload(self, data: Any) -> Any:
+        """兼容模型返回的常见包壳结构。"""
+        if not isinstance(data, dict):
+            return data
+
+        # 某些模型会把真实计划包在 trip_plan/data/plan 字段里。
+        nested = None
+        for key in ("trip_plan", "data", "plan"):
+            value = data.get(key)
+            if isinstance(value, dict):
+                nested = dict(value)
+                break
+
+        if nested is None:
+            return data
+
+        # 从外层搬运几个常见字段，避免只包了一层导致顶层验证失败。
+        for key in ("weather_info", "overall_suggestions", "budget"):
+            if key not in nested and key in data:
+                nested[key] = data[key]
+
+        return nested
+
+    def _extract_first_number(self, value: Any, default: int = 0) -> int:
+        """从字符串/数字中提取第一个数值。"""
+        import re as _re
+
+        if value is None:
+            return default
+        if isinstance(value, (int, float)):
+            return int(value)
+
+        text = str(value)
+        match = _re.search(r'-?\d+(?:\.\d+)?', text)
+        if not match:
+            return default
+        try:
+            return int(float(match.group()))
+        except Exception:
+            return default
+
+    def _normalize_location(self, raw: Any) -> dict:
+        """将多种坐标结构归一化为项目内部的经纬度对象。"""
+        default = {"longitude": 116.397128, "latitude": 39.916527}
+        if not isinstance(raw, dict):
+            return default
+
+        longitude = raw.get("longitude", raw.get("lng", raw.get("lon")))
+        latitude = raw.get("latitude", raw.get("lat"))
+
+        try:
+            if longitude is None or latitude is None:
+                return default
+            return {
+                "longitude": float(longitude),
+                "latitude": float(latitude),
+            }
+        except Exception:
+            return default
+
+    def _normalize_hotel_payload(self, raw: Any) -> Optional[dict]:
+        """将 planner 生成的酒店结构归一化。"""
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text.startswith("{") and text.endswith("}"):
+                try:
+                    raw = ast.literal_eval(text)
+                except Exception:
+                    raw = {"name": text}
+
+        if not isinstance(raw, dict):
+            return None
+
+        name = str(
+            raw.get("name")
+            or raw.get("hotel_name")
+            or raw.get("title")
+            or ""
+        ).strip()
+        if not name:
+            return None
+
+        estimated_cost = self._extract_first_number(
+            raw.get("estimated_cost", raw.get("price", raw.get("cost"))), 0
+        )
+
+        if estimated_cost <= 0:
+            hotel_type_text = str(raw.get("type") or raw.get("category") or raw.get("price_range") or "").lower()
+            if "豪华" in hotel_type_text or "luxury" in hotel_type_text:
+                estimated_cost = 900
+            elif "舒适" in hotel_type_text or "comfort" in hotel_type_text:
+                estimated_cost = 450
+            elif "民宿" in hotel_type_text or "homestay" in hotel_type_text:
+                estimated_cost = 380
+            else:
+                estimated_cost = 280
+
+        return {
+            "name": name,
+            "address": str(raw.get("address") or raw.get("location") or "").strip(),
+            "location": self._normalize_location(raw.get("location")),
+            "price_range": str(raw.get("price_range") or raw.get("price") or raw.get("price_text") or "").strip(),
+            "rating": str(raw.get("rating") or raw.get("score") or "").strip(),
+            "distance": str(raw.get("distance") or raw.get("distance_text") or "").strip(),
+            "type": str(raw.get("type") or raw.get("category") or "").strip(),
+            "estimated_cost": estimated_cost,
+        }
+
+    def _is_default_location(self, location: Any) -> bool:
+        """判断是否为兜底坐标（北京默认点）或无效坐标。"""
+        if not isinstance(location, dict):
+            return True
+        try:
+            lng = float(location.get("longitude"))
+            lat = float(location.get("latitude"))
+        except Exception:
+            return True
+        return abs(lng - 116.397128) < 1e-6 and abs(lat - 39.916527) < 1e-6
+
+    def _refresh_location_if_needed(self, item: dict, city: str) -> dict:
+        """若坐标缺失或落在默认北京兜底点，则按名称重新地理编码。"""
+        if not isinstance(item, dict):
+            return item
+        if not self._is_default_location(item.get("location")):
+            return item
+
+        name = str(item.get("name") or "").strip()
+        if not name:
+            return item
+
+        try:
+            from ..services.xhs_service import geocode_amap
+            item["location"] = geocode_amap(name, city)
+        except Exception:
+            pass
+        return item
+
+    def _normalize_attraction_payload(self, raw: Any) -> Optional[dict]:
+        """将景点结构归一化为 Attraction。"""
+        if not isinstance(raw, dict):
+            return None
+
+        name = str(
+            raw.get("name")
+            or raw.get("title")
+            or raw.get("spot_name")
+            or raw.get("attraction_name")
+            or ""
+        ).strip()
+        if not name:
+            return None
+
+        return {
+            "name": name,
+            "address": str(raw.get("address") or raw.get("location_text") or "").strip(),
+            "location": self._normalize_location(raw.get("location")),
+            "visit_duration": self._extract_first_number(
+                raw.get("visit_duration", raw.get("duration", raw.get("stay_minutes"))),
+                120,
+            ),
+            "description": str(
+                raw.get("description")
+                or raw.get("reason")
+                or raw.get("tips")
+                or raw.get("summary")
+                or ""
+            ).strip(),
+            "category": str(raw.get("category") or raw.get("type") or "景点").strip(),
+            "ticket_price": self._extract_first_number(
+                raw.get("ticket_price", raw.get("price", raw.get("ticket"))),
+                0,
+            ),
+            "reservation_required": bool(raw.get("reservation_required", False)),
+            "reservation_tips": str(raw.get("reservation_tips") or raw.get("reservation") or "").strip(),
+        }
+
+    def _normalize_meal_payload(self, raw: Any, meal_type: str = "snack") -> Optional[dict]:
+        """将餐饮结构归一化为 Meal。"""
+        if isinstance(raw, str):
+            name = raw.strip()
+            if not name:
+                return None
+            return {"type": meal_type, "name": name, "description": "", "estimated_cost": 0}
+
+        if not isinstance(raw, dict):
+            return None
+
+        name = str(raw.get("name") or raw.get("title") or raw.get("restaurant") or "").strip()
+        if not name:
+            return None
+
+        raw_type = str(raw.get("type") or raw.get("meal_type") or meal_type).strip().lower()
+        type_map = {
+            "早餐": "breakfast",
+            "早饭": "breakfast",
+            "breakfast": "breakfast",
+            "午餐": "lunch",
+            "中餐": "lunch",
+            "lunch": "lunch",
+            "晚餐": "dinner",
+            "晚饭": "dinner",
+            "dinner": "dinner",
+            "小吃": "snack",
+            "加餐": "snack",
+            "snack": "snack",
+        }
+        normalized_type = type_map.get(raw_type, type_map.get(str(raw.get("type") or ""), meal_type))
+
+        estimated_cost = self._extract_first_number(raw.get("estimated_cost", raw.get("price", raw.get("cost"))), 0)
+        if estimated_cost <= 0:
+            fallback_cost_map = {
+                "breakfast": 25,
+                "lunch": 55,
+                "dinner": 75,
+                "snack": 20,
+            }
+            estimated_cost = fallback_cost_map.get(normalized_type or meal_type, 0)
+
+        return {
+            "type": normalized_type or meal_type,
+            "name": name,
+            "address": str(raw.get("address") or "").strip() or None,
+            "location": self._normalize_location(raw.get("location")) if raw.get("location") else None,
+            "description": str(raw.get("description") or raw.get("tips") or "").strip() or None,
+            "estimated_cost": estimated_cost,
+        }
+
+    def _normalize_weather_text(self, text: str) -> dict:
+        """从类似“多云，24°C/15°C，南风1-3级”的字符串提取天气信息。"""
+        import re as _re
+
+        raw = str(text or "").strip()
+        if raw.startswith("{") and raw.endswith("}"):
+            try:
+                payload = ast.literal_eval(raw)
+                if isinstance(payload, dict):
+                    condition = str(payload.get("condition") or payload.get("day_weather") or "").strip()
+                    wind = str(payload.get("wind") or payload.get("wind_power") or "").strip()
+                    temp = str(payload.get("temp") or payload.get("temperature") or "").strip()
+                    synthetic = ",".join(part for part in (condition, temp, wind) if part)
+                    raw = synthetic or raw
+            except Exception:
+                pass
+
+        weather = {
+            "day_weather": raw,
+            "night_weather": "",
+            "day_temp": 0,
+            "night_temp": 0,
+            "wind_direction": "",
+            "wind_power": "",
+        }
+        if not raw:
+            return weather
+
+        parts = [part.strip() for part in raw.replace("，", ",").split(",") if part.strip()]
+        if parts:
+            weather["day_weather"] = parts[0]
+        if len(parts) >= 2:
+            temp_match = _re.search(r'(-?\d+)\s*°?[Cc]?\s*/\s*(-?\d+)', parts[1])
+            if temp_match:
+                weather["day_temp"] = int(temp_match.group(1))
+                weather["night_temp"] = int(temp_match.group(2))
+        if len(parts) >= 3:
+            wind_text = parts[2]
+            wind_match = _re.match(r'(.+?)(\d.*)$', wind_text)
+            if wind_match:
+                weather["wind_direction"] = wind_match.group(1).strip()
+                weather["wind_power"] = wind_match.group(2).strip()
+            else:
+                weather["wind_direction"] = wind_text
+
+        return weather
+
+    def _extract_json_block_from_text(self, text: str) -> Any:
+        """从工具返回文本中提取 JSON block。"""
+        import re as _re
+
+        if not text:
+            return None
+
+        for pattern in (r'(\{[\s\S]*\})', r'(\[[\s\S]*\])'):
+            match = _re.search(pattern, text)
+            if not match:
+                continue
+            candidate = match.group(1)
+            try:
+                return json.loads(candidate)
+            except Exception:
+                continue
+        return None
+
+    def _parse_attraction_context(self, attraction_context: str) -> List[dict]:
+        """从小红书提取上下文中恢复景点列表。"""
+        if not attraction_context:
+            return []
+
+        attractions: List[dict] = []
+        import re as _re
+        for line in attraction_context.splitlines():
+            line = line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                payload = json.loads(line)
+            except Exception:
+                continue
+            normalized = self._normalize_attraction_payload(payload)
+            if normalized:
+                attractions.append(normalized)
+
+        # 去重
+        deduped: List[dict] = []
+        seen = set()
+        for item in attractions:
+            key = item.get("name")
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+        return deduped
+
+    def _parse_hotel_context(self, hotel_context: str) -> Optional[dict]:
+        """从酒店工具结果中恢复一个酒店候选。"""
+        payload = self._extract_json_block_from_text(hotel_context)
+        if not isinstance(payload, dict):
+            return None
+
+        pois = payload.get("pois")
+        if not isinstance(pois, list) or not pois:
+            return None
+
+        first = pois[0]
+        if not isinstance(first, dict):
+            return None
+
+        return self._normalize_hotel_payload({
+            "name": first.get("name"),
+            "address": first.get("address"),
+            "location": first.get("location"),
+            "type": first.get("type"),
+        })
+
+    def _parse_weather_context(self, weather_context: str, request: TripRequest) -> List[dict]:
+        """从天气工具结果中恢复 weather_info。"""
+        payload = self._extract_json_block_from_text(weather_context)
+        if not isinstance(payload, dict):
+            return []
+
+        forecasts = payload.get("forecasts")
+        if not isinstance(forecasts, list):
+            return []
+
+        target_dates = [
+            (datetime.strptime(request.start_date, "%Y-%m-%d") + timedelta(days=i)).strftime("%Y-%m-%d")
+            for i in range(request.travel_days)
+        ]
+        forecast_by_date = {
+            str(item.get("date")): item
+            for item in forecasts
+            if isinstance(item, dict) and item.get("date")
+        }
+
+        weather_items: List[dict] = []
+        for date_str in target_dates:
+            source = forecast_by_date.get(date_str)
+            if not source:
+                continue
+            weather_items.append({
+                "date": date_str,
+                "day_weather": str(source.get("dayweather") or "").strip(),
+                "night_weather": str(source.get("nightweather") or "").strip(),
+                "day_temp": self._extract_first_number(source.get("daytemp"), 0),
+                "night_temp": self._extract_first_number(source.get("nighttemp"), 0),
+                "wind_direction": str(source.get("daywind") or "").strip(),
+                "wind_power": str(source.get("daypower") or "").strip(),
+            })
+
+        # 如果精确日期匹配不足，则按顺序映射到用户请求日期，避免只出现 1 天天气。
+        if len(weather_items) < request.travel_days:
+            ordered_forecasts = [item for item in forecasts if isinstance(item, dict)]
+            weather_items = []
+            for index, date_str in enumerate(target_dates):
+                source = ordered_forecasts[index] if index < len(ordered_forecasts) else None
+                if not source:
+                    break
+                weather_items.append({
+                    "date": date_str,
+                    "day_weather": str(source.get("dayweather") or "").strip(),
+                    "night_weather": str(source.get("nightweather") or "").strip(),
+                    "day_temp": self._extract_first_number(source.get("daytemp"), 0),
+                    "night_temp": self._extract_first_number(source.get("nighttemp"), 0),
+                    "wind_direction": str(source.get("daywind") or "").strip(),
+                    "wind_power": str(source.get("daypower") or "").strip(),
+                })
+
+        return weather_items
+
+    def _merge_attraction_fallbacks(self, days: List[dict], fallback_attractions: List[dict], request: TripRequest) -> None:
+        """当 planner 未产出景点时，用小红书提取结果回填。"""
+        if not fallback_attractions:
+            return
+
+        if any(day.get("attractions") for day in days):
+            return
+
+        # 2-3 个景点均匀分配到每天，优先前几天。
+        idx = 0
+        total = len(fallback_attractions)
+        for day in days:
+            remaining_days = max(1, len(days) - day["day_index"])
+            remaining_items = total - idx
+            if remaining_items <= 0:
+                break
+            take = max(1, min(3, (remaining_items + remaining_days - 1) // remaining_days))
+            day["attractions"] = fallback_attractions[idx: idx + take]
+            idx += take
+
+        # 如果还有剩余，追加到最后一天。
+        if idx < total and days:
+            days[-1]["attractions"].extend(fallback_attractions[idx:])
+
+    def _repair_day_details(self, days: List[dict], request: TripRequest, hotel_fallback: Optional[dict]) -> None:
+        """补齐每日明细，避免空壳计划进入前端。"""
+        for index, day in enumerate(days):
+            day["day_index"] = index
+
+            if not str(day.get("description") or "").strip() or str(day.get("description")).startswith("第") and not day.get("attractions"):
+                if day.get("attractions"):
+                    attraction_names = "、".join(a.get("name", "") for a in day["attractions"][:2] if a.get("name"))
+                    if attraction_names:
+                        day["description"] = f"游览{attraction_names}"
+                if not str(day.get("description") or "").strip():
+                    day["description"] = f"第{index + 1}天行程"
+
+            if not day.get("hotel") and hotel_fallback:
+                day["hotel"] = dict(hotel_fallback)
+            if day.get("hotel"):
+                day["hotel"] = self._refresh_location_if_needed(day["hotel"], request.city)
+
+            if not str(day.get("accommodation") or "").strip():
+                day["accommodation"] = request.accommodation
+
+            normalized_attractions = []
+            for attraction in day.get("attractions", []):
+                normalized_attractions.append(self._refresh_location_if_needed(attraction, request.city))
+            day["attractions"] = normalized_attractions
+
+            # 如果餐饮仍是纯占位词，用景点信息生成更具体的说明。
+            for meal in day.get("meals", []):
+                if meal.get("description"):
+                    continue
+                if meal.get("name") not in {"早餐推荐", "午餐推荐", "晚餐推荐"}:
+                    continue
+                related = None
+                meal_type = meal.get("type")
+                for attraction in day.get("attractions", []):
+                    category = str(attraction.get("category") or "")
+                    name = str(attraction.get("name") or "")
+                    if meal_type == "breakfast" and "早餐" in category:
+                        related = name
+                        break
+                    if meal_type == "lunch" and "午餐" in category:
+                        related = name
+                        break
+                    if meal_type == "dinner" and "晚餐" in category:
+                        related = name
+                        break
+                if related:
+                    meal["name"] = related
+                    meal["description"] = f"{related} 用餐"
+
+    def _needs_llm_detail_enrichment(self, data: dict) -> bool:
+        """判断当前计划是否过于空壳，需要一次定向补全。"""
+        if not isinstance(data, dict):
+            return False
+
+        days = data.get("days") or []
+        if not isinstance(days, list) or not days:
+            return False
+
+        placeholder_meals = 0
+        total_meals = 0
+        priced_attractions = 0
+        total_attractions = 0
+
+        for day in days:
+            for attraction in day.get("attractions", []):
+                total_attractions += 1
+                if self._extract_first_number(attraction.get("ticket_price"), 0) > 0:
+                    priced_attractions += 1
+            for meal in day.get("meals", []):
+                total_meals += 1
+                if meal.get("name") in {"早餐推荐", "午餐推荐", "晚餐推荐"}:
+                    placeholder_meals += 1
+
+        all_meals_placeholder = total_meals > 0 and placeholder_meals == total_meals
+        no_ticket_prices = total_attractions > 0 and priced_attractions == 0
+        return all_meals_placeholder or no_ticket_prices
+
+    def _enrich_missing_details_with_llm(
+        self,
+        data: dict,
+        request: TripRequest,
+        attraction_context: str,
+        weather_context: str,
+        hotel_context: str,
+    ) -> dict:
+        """针对缺失的票价、餐饮详情等做一次定向补全。"""
+        llm = get_llm()
+        prompt = f"""你需要修补一份旅行计划 JSON 中缺失的细节。
+
+目标：输出一个与当前系统兼容的 JSON 对象，字段必须严格符合 TripPlan：
+- city
+- start_date
+- end_date
+- days: 每项必须包含 date, day_index, description, transportation, accommodation, hotel, attractions, meals
+- weather_info
+- overall_suggestions
+- budget
+
+修补要求：
+1. 保持原有日期和天数不变，不能删天数。
+2. 每天的 meals 中 breakfast/lunch/dinner 不能再是“早餐推荐/午餐推荐/晚餐推荐”这种占位词，改成更具体的餐馆或食物名称，并给出 estimated_cost 纯数字。
+3. attractions 中 ticket_price 若为 0，请按常见公开票价给出保守估算，必须是纯数字。
+4. 不要删除已有景点，不要删除已有酒店。
+5. weather_info 要覆盖 {request.start_date} 到 {request.end_date} 每一天。
+6. 只能输出 JSON，不要解释。
+
+用户请求:
+{request.model_dump(mode='json')}
+
+当前旅行计划:
+{json.dumps(data, ensure_ascii=False, indent=2)}
+
+景点上下文:
+{attraction_context[:4000]}
+
+天气上下文:
+{weather_context[:3000]}
+
+酒店上下文:
+{hotel_context[:3000]}
+"""
+        try:
+            response = llm._client.chat.completions.create(
+                model=llm.model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1,
+                max_tokens=4000,
+            )
+            content = response.choices[0].message.content or ""
+            payload = self._extract_json_block_from_text(content)
+            if isinstance(payload, dict):
+                return payload
+        except Exception as e:
+            print(f"⚠️  LLM 细节补全失败: {e}")
+        return data
+
+    def _ensure_weather_info(self, current: List[dict], weather_context: str, request: TripRequest) -> List[dict]:
+        """优先使用结构化天气工具结果，兜底保留当前值。"""
+        parsed = self._parse_weather_context(weather_context, request)
+        if parsed:
+            return parsed
+        return current
+
+    def _normalize_budget_payload(self, raw: Any, days: List[dict]) -> dict:
+        """将预算结构归一化为纯数字。"""
+        if not isinstance(raw, dict):
+            raw = {}
+
+        total_attractions_fallback = sum(
+            self._extract_first_number(a.get("ticket_price"), 0)
+            for d in days for a in d["attractions"]
+        )
+        total_hotels_fallback = sum(
+            self._extract_first_number((d.get("hotel") or {}).get("estimated_cost"), 0)
+            for d in days
+        )
+        total_meals_fallback = sum(
+            self._extract_first_number(m.get("estimated_cost"), 0)
+            for d in days for m in d["meals"]
+        )
+        total_transport_fallback = self._extract_first_number(raw.get("total_transportation"), 0)
+
+        total_attractions = self._extract_first_number(raw.get("total_attractions"), total_attractions_fallback)
+        total_hotels = self._extract_first_number(raw.get("total_hotels"), total_hotels_fallback)
+        total_meals = self._extract_first_number(raw.get("total_meals"), total_meals_fallback)
+        total_transportation = self._extract_first_number(raw.get("total_transportation"), total_transport_fallback)
+
+        computed_total = total_attractions + total_hotels + total_meals + total_transportation
+        total = self._extract_first_number(raw.get("total"), computed_total)
+        if total <= 0:
+            total = computed_total
+
+        return {
+            "total_attractions": total_attractions,
+            "total_hotels": total_hotels,
+            "total_meals": total_meals,
+            "total_transportation": total_transportation,
+            "total": total,
+        }
+
+    def _coerce_trip_plan_shape(
+        self,
+        data: Any,
+        request: TripRequest,
+        attraction_context: str = "",
+        weather_context: str = "",
+        hotel_context: str = "",
+    ) -> Any:
+        """将近似旅行计划结构强制归一化为 TripPlan 可接受的形状。"""
+        if not isinstance(data, dict):
+            return data
+
+        normalized = self._normalize_planner_payload(data)
+        if not isinstance(normalized, dict):
+            return normalized
+
+        # 已经满足标准结构时，直接返回。
+        standard_keys = {"city", "start_date", "end_date", "days", "overall_suggestions"}
+        if standard_keys.issubset(set(normalized.keys())):
+            return normalized
+
+        raw_days = normalized.get("days")
+        if not isinstance(raw_days, list):
+            raw_days = normalized.get("itinerary")
+        if not isinstance(raw_days, list):
+            raw_days = normalized.get("schedule")
+        if not isinstance(raw_days, list):
+            raw_days = []
+
+        weather_info: List[dict] = []
+        days: List[dict] = []
+
+        for idx, raw_day in enumerate(raw_days):
+            if not isinstance(raw_day, dict):
+                continue
+
+            day_index = self._extract_first_number(raw_day.get("day", raw_day.get("day_index")), idx + 1) - 1
+            if day_index < 0:
+                day_index = idx
+
+            hotel = self._normalize_hotel_payload(
+                raw_day.get("hotel")
+                or raw_day.get("accommodation")
+                or raw_day.get("lodging")
+            )
+
+            raw_attractions = (
+                raw_day.get("attractions")
+                or raw_day.get("spots")
+                or raw_day.get("scenic_spots")
+                or raw_day.get("itinerary")
+                or []
+            )
+            attractions: List[dict] = []
+            meals: List[dict] = []
+            if isinstance(raw_attractions, list):
+                for item in raw_attractions:
+                    if isinstance(item, dict):
+                        category_text = str(item.get("category") or item.get("type") or "").strip().lower()
+                        meal_key_map = {
+                            "早餐": "breakfast",
+                            "早饭": "breakfast",
+                            "breakfast": "breakfast",
+                            "午餐": "lunch",
+                            "中餐": "lunch",
+                            "lunch": "lunch",
+                            "晚餐": "dinner",
+                            "晚饭": "dinner",
+                            "dinner": "dinner",
+                            "小吃": "snack",
+                            "snack": "snack",
+                        }
+                        meal_type = meal_key_map.get(category_text)
+                        if meal_type:
+                            normalized_meal = self._normalize_meal_payload(item, meal_type)
+                            if normalized_meal:
+                                meals.append(normalized_meal)
+                            continue
+                    normalized_item = self._normalize_attraction_payload(item)
+                    if normalized_item:
+                        attractions.append(normalized_item)
+
+            raw_meals = raw_day.get("meals") or raw_day.get("dining") or raw_day.get("food")
+            if isinstance(raw_meals, dict):
+                for meal_key in ("breakfast", "lunch", "dinner", "snack"):
+                    if meal_key in raw_meals:
+                        normalized_meal = self._normalize_meal_payload(raw_meals.get(meal_key), meal_key)
+                        if normalized_meal:
+                            meals.append(normalized_meal)
+            elif isinstance(raw_meals, list):
+                for meal in raw_meals:
+                    normalized_meal = self._normalize_meal_payload(meal)
+                    if normalized_meal:
+                        meals.append(normalized_meal)
+
+            for meal_key in ("breakfast", "lunch", "dinner", "snack"):
+                if meal_key in raw_day:
+                    normalized_meal = self._normalize_meal_payload(raw_day.get(meal_key), meal_key)
+                    if normalized_meal:
+                        meals.append(normalized_meal)
+
+            # 去重：优先保留更具体的餐饮信息
+            deduped_meals: List[dict] = []
+            seen_meal_types = set()
+            for meal in meals:
+                meal_type = str(meal.get("type") or "")
+                if meal_type in seen_meal_types:
+                    continue
+                seen_meal_types.add(meal_type)
+                deduped_meals.append(meal)
+            meals = deduped_meals
+
+            existing_meal_types = {str(meal.get("type") or "") for meal in meals}
+            for meal_key, fallback_name in (
+                ("breakfast", "早餐推荐"),
+                ("lunch", "午餐推荐"),
+                ("dinner", "晚餐推荐"),
+            ):
+                if meal_key in existing_meal_types:
+                    continue
+                meals.append({
+                    "type": meal_key,
+                    "name": fallback_name,
+                    "description": None,
+                    "estimated_cost": {"breakfast": 25, "lunch": 55, "dinner": 75}[meal_key],
+                })
+
+            meal_order = {"breakfast": 0, "lunch": 1, "dinner": 2, "snack": 3}
+            meals.sort(key=lambda meal: meal_order.get(str(meal.get("type") or ""), 99))
+
+            description = str(
+                raw_day.get("description")
+                or raw_day.get("theme")
+                or raw_day.get("summary")
+                or f"第{day_index + 1}天行程"
+            ).strip()
+
+            transportation = str(
+                raw_day.get("transportation")
+                or raw_day.get("transport")
+                or raw_day.get("traffic")
+                or request.transportation
+            ).strip()
+
+            accommodation_value = raw_day.get("accommodation_type") or raw_day.get("accommodation")
+            if isinstance(accommodation_value, dict):
+                accommodation = str(accommodation_value.get("type") or accommodation_value.get("name") or request.accommodation).strip()
+            else:
+                accommodation = str(accommodation_value or request.accommodation).strip()
+
+            day_payload = {
+                "date": str(raw_day.get("date") or "").strip() or request.start_date,
+                "day_index": day_index,
+                "description": description,
+                "transportation": transportation or request.transportation,
+                "accommodation": accommodation or request.accommodation,
+                "hotel": hotel,
+                "attractions": attractions,
+                "meals": meals,
+            }
+            days.append(day_payload)
+
+            weather_text = raw_day.get("weather")
+            if weather_text:
+                weather_item = {"date": day_payload["date"], **self._normalize_weather_text(str(weather_text))}
+                weather_info.append(weather_item)
+
+        budget = self._normalize_budget_payload(normalized.get("budget"), days)
+
+        # 若 planner 漏掉了某一天，按请求日期补齐空白日程，避免 4 天请求被渲染成 3 天。
+        if len(days) < request.travel_days:
+            existing_dates = {str(day.get("date") or "") for day in days}
+            from datetime import datetime, timedelta
+            start_dt = datetime.strptime(request.start_date, "%Y-%m-%d")
+
+            for offset in range(request.travel_days):
+                date_str = (start_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
+                if date_str in existing_dates:
+                    continue
+                days.append({
+                    "date": date_str,
+                    "day_index": offset,
+                    "description": f"第{offset + 1}天自由行与休整",
+                    "transportation": request.transportation,
+                    "accommodation": request.accommodation,
+                    "hotel": None,
+                    "attractions": [],
+                    "meals": [
+                        {"type": "breakfast", "name": "早餐推荐", "description": None, "estimated_cost": 25},
+                        {"type": "lunch", "name": "午餐推荐", "description": None, "estimated_cost": 55},
+                        {"type": "dinner", "name": "晚餐推荐", "description": None, "estimated_cost": 75},
+                    ],
+                })
+
+            days.sort(key=lambda item: (str(item.get("date") or ""), int(item.get("day_index", 0))))
+            for index, day in enumerate(days):
+                day["day_index"] = index
+
+        attraction_fallbacks = self._parse_attraction_context(attraction_context)
+        hotel_fallback = self._parse_hotel_context(hotel_context)
+        self._merge_attraction_fallbacks(days, attraction_fallbacks, request)
+        self._repair_day_details(days, request, hotel_fallback)
+
+        coerced = {
+            "city": str(normalized.get("city") or request.city).strip() or request.city,
+            "start_date": str(normalized.get("start_date") or request.start_date).strip() or request.start_date,
+            "end_date": str(normalized.get("end_date") or request.end_date).strip() or request.end_date,
+            "days": days,
+            "weather_info": self._ensure_weather_info(
+                normalized.get("weather_info") if isinstance(normalized.get("weather_info"), list) else weather_info,
+                weather_context,
+                request,
+            ),
+            "overall_suggestions": str(
+                normalized.get("overall_suggestions")
+                or normalized.get("summary")
+                or normalized.get("title")
+                or f"{request.city}{request.travel_days}日游行程建议"
+            ).strip(),
+            "budget": budget,
+        }
+        if request.travel_days and len(days) >= request.travel_days and f"{request.travel_days - 1}日" in coerced["overall_suggestions"]:
+            coerced["overall_suggestions"] = coerced["overall_suggestions"].replace(f"{request.travel_days - 1}日", f"{request.travel_days}日")
+
+        if self._needs_llm_detail_enrichment(coerced):
+            enriched = self._enrich_missing_details_with_llm(
+                coerced,
+                request,
+                attraction_context,
+                weather_context,
+                hotel_context,
+            )
+            if isinstance(enriched, dict):
+                coerced = enriched
+
+        return coerced
+
+    def _parse_response(
+        self,
+        response: str,
+        request: TripRequest,
+        attraction_context: str = "",
+        weather_context: str = "",
+        hotel_context: str = "",
+    ) -> TripPlan:
         """
         解析Agent响应，带有多层容错清理
         
@@ -893,7 +1782,13 @@ JSON 的 key 名称保持英文不变，只翻译 value 中的文字。"""
             last_error = None
             for attempt_name, candidate in parse_attempts:
                 try:
-                    data = json.loads(candidate)
+                    data = self._coerce_trip_plan_shape(
+                        json.loads(candidate),
+                        request,
+                        attraction_context=attraction_context,
+                        weather_context=weather_context,
+                        hotel_context=hotel_context,
+                    )
                     if attempt_name != "基础清理":
                         print(f"✅ JSON 通过「{attempt_name}」成功解析")
                     # 转换为TripPlan对象
@@ -914,7 +1809,13 @@ JSON 的 key 名称保持英文不变，只翻译 value 中的文字。"""
             llm_fixed = self._llm_repair_json(json_str)
             llm_fixed = self._sanitize_json_str(llm_fixed)
             try:
-                data = json.loads(llm_fixed)
+                data = self._coerce_trip_plan_shape(
+                    json.loads(llm_fixed),
+                    request,
+                    attraction_context=attraction_context,
+                    weather_context=weather_context,
+                    hotel_context=hotel_context,
+                )
                 print("✅ JSON 通过 LLM 修复成功解析")
                 return TripPlan(**data)
             except Exception as e_llm:
@@ -993,4 +1894,3 @@ def reset_trip_planner_agent() -> None:
     """重置旅行规划多智能体实例（用于运行时配置更新后热生效）。"""
     global _multi_agent_planner
     _multi_agent_planner = None
-

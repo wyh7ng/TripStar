@@ -1,8 +1,12 @@
 """POI相关API路由"""
 
-from fastapi import APIRouter, HTTPException
+from urllib.parse import quote
+
+import httpx
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from typing import List, Optional
+from fastapi.responses import Response
 from ...services.amap_service import get_amap_service
 
 router = APIRouter(prefix="/poi", tags=["POI"])
@@ -90,7 +94,7 @@ async def search_poi(keywords: str, city: str = "北京"):
     summary="获取景点图片",
     description="根据景点名称从小红书获取图片"
 )
-async def get_attraction_photo(name: str, city: Optional[str] = None):
+async def get_attraction_photo(request: Request, name: str, city: Optional[str] = None):
     """
     获取景点图片
 
@@ -103,16 +107,39 @@ async def get_attraction_photo(name: str, city: Optional[str] = None):
     """
     try:
         from ...services.xhs_service import get_photo_from_xhs
-        
-        # 为了避免同名的流行歌曲（如许嵩的《断桥残雪》）、小说或人名干扰
-        # 强制带上前缀“景点”，能够绝对限定搜索范围在旅游打卡贴内
-        query_kw = f"{name} 风景"
-        photo_url = await get_photo_from_xhs(query_kw)
+
+        query_candidates = []
+        scenic_type_tokens = ("公园", "景区", "古城", "寺", "祠", "园", "府", "山", "湖", "博物馆", "遗址")
+
+        if city:
+            query_candidates.extend([
+                f"{city} {name} 景区 实拍",
+                f"{city} {name} 旅游 风景",
+                f"{city} {name} 打卡",
+            ])
+
+        query_candidates.extend([
+            f"{name} 景区 实拍" if not any(token in name for token in scenic_type_tokens) else f"{name} 实拍",
+            f"{name} 风景",
+            f"{name} 旅游",
+            name,
+        ])
+
+        photo_url = ""
+        for query_kw in query_candidates:
+            photo_url = await get_photo_from_xhs(query_kw)
+            if photo_url:
+                break
 
         if not photo_url:
             # 兜底：交由前端展示默认占位图
             print(f"⚠️ 无法为 {name} 找到对应的小红书景点图片，返回空")
             photo_url = ""
+        else:
+            # 不直接把小红书 CDN 外链暴露给前端，统一走后端代理，规避防盗链/CORS/导出失败。
+            base = str(request.base_url).rstrip("/")
+            proxied = f"{base}/api/poi/photo/proxy?src={quote(photo_url, safe='')}"
+            photo_url = proxied
             
         return {
             "success": True,
@@ -130,3 +157,34 @@ async def get_attraction_photo(name: str, city: Optional[str] = None):
             detail=f"获取景点图片失败: {str(e)}"
         )
 
+
+@router.get(
+    "/photo/proxy",
+    summary="图片代理",
+    description="代理拉取景点图片，规避第三方图片防盗链与前端跨域加载失败"
+)
+async def proxy_attraction_photo(src: str = Query(..., description="原始图片 URL")):
+    """代理第三方图片，让前端始终加载本域图片地址。"""
+    try:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://www.xiaohongshu.com/",
+        }
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+            resp = await client.get(src, headers=headers)
+            resp.raise_for_status()
+
+        content_type = resp.headers.get("content-type", "image/jpeg")
+        cache_control = resp.headers.get("cache-control", "public, max-age=86400")
+        return Response(
+            content=resp.content,
+            media_type=content_type,
+            headers={"Cache-Control": cache_control},
+        )
+    except Exception as e:
+        print(f"❌ 图片代理失败: {src} -> {e}")
+        raise HTTPException(status_code=502, detail=f"图片代理失败: {str(e)}")

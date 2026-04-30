@@ -407,8 +407,8 @@ def get_xhs_photo_sync(keyword: str) -> str:
     try:
         client = get_xhs_client()
 
-        # 搜图时强制按"最新"排序，避开综合高赞的含文字攻略图
-        res_json = client.search_notes(keyword=keyword, sort_type=0)
+        # 搜图时优先按"最新"排序，尽量命中实拍图而非攻略拼图
+        res_json = client.search_notes(keyword=keyword, sort_type=1)
         items = res_json.get("data", {}).get("items", [])
 
         target_note_id = None
